@@ -1,0 +1,404 @@
+// ACP 不可用时的回退传输层：`doubao -p` 非交互模式。
+//
+// ═══════════════════════════════════════════════════════════════════════
+// 为什么需要这一层
+// ═══════════════════════════════════════════════════════════════════════
+//
+// `@bytedance/doubao-cli` 2.41.1 在部分机器上（macOS arm64 已复现）
+// ACP 服务端的 `session/new` 恒定失败：
+//
+//   → {"code":-32603,"message":"\"invalid argument\""}
+//
+// 换 cwd、换 clientCapabilities、换权限档、清空/删除本地会话库、
+// 甚至让 CLI 自建全新存储都无效，错误一字不差；而同一份二进制用
+// `doubao -p "…" -C <dir>` 完全正常。也就是说 ACP 那条链路上的
+// `createChat(cwd)` 在原生层挂了，插件侧无参可调。
+//
+// 于是这里提供第二条链路，接口与 DoubaoAcpPool 完全一致，把
+// `doubao -p --output-format stream-json` 当成传输层：
+//
+//   chat.mjs ── pool.prompt() ──▶ doubao -p <text> --output-format stream-json
+//                                      │ system/init  → session_id
+//                                      │ stream_event → text_delta（流式）
+//                                      │ result       → 收尾
+//
+// 代价：每次请求起一个新进程（MCP 初始化开销要重付一遍），没有
+// session/request_permission 反查，上下文靠 `--resume <session_id>` 续。
+//
+// ═══════════════════════════════════════════════════════════════════════
+// 实测到的两个关键约束
+// ═══════════════════════════════════════════════════════════════════════
+//
+// 1. 提示词走 stdin（`-p -`），不走 argv：magpie 首轮的完整上下文可以到
+//    十几万字符，塞进 argv 会撞 ARG_MAX。
+// 2. `--resume` 必须带会话 ID，否则 CLI 报错；且它能正确继承上下文。
+// 3. stdout 里除了 JSON 事件还混着 `[cli-chat] {...}` 这类日志行，必须过滤。
+
+import { spawn } from "node:child_process"
+import readline from "node:readline"
+import { DEFAULT_MODEL_ID, DEFAULT_PROMPT_TIMEOUT_MS } from "./constants.mjs"
+import { AcpError, DoubaoAcpPool } from "./acp.mjs"
+import { spawnSpec } from "./cli.mjs"
+import { cliPermissionMode } from "./pure.mjs"
+
+const STDERR_TAIL_MAX = 4_000
+
+/**
+ * 把 `doubao -p --output-format stream-json` 当成一个 ACP 平替。
+ * 对外暴露的字段（sessions / conn / binary / ensure / openSession /
+ * closeSession / prompt / dispose）与 DoubaoAcpPool 一致，因此
+ * chat.mjs 不需要知道自己走在哪条链路上。
+ */
+export class DoubaoCliPool {
+  constructor({ binary, settings = {}, log } = {}) {
+    this.binary = binary
+    this.settings = settings
+    this.log = log
+    this.label = "doubao -p"
+    /** key → { key, cwd, cliSessionId, closed, queue, busy, lastUsed } */
+    this.sessions = new Map()
+    /** chat.mjs 会读 pool.conn?.closed：回退链路没有长连接，恒为 null */
+    this.conn = null
+    this.children = new Set()
+    this.idleTimer = null
+  }
+
+  async ensure() {
+    return this
+  }
+
+  async openSession(key, cwd) {
+    const existing = this.sessions.get(key)
+    if (existing && existing.cwd === cwd && !existing.closed) return existing
+    if (existing) this.closeSession(key)
+    const rec = {
+      key,
+      cwd,
+      // 首次没有会话 ID，靠 stream-json 的 system/init 事件补上
+      cliSessionId: "",
+      closed: false,
+      busy: false,
+      queue: Promise.resolve(),
+      lastUsed: Date.now(),
+    }
+    this.sessions.set(key, rec)
+    return rec
+  }
+
+  closeSession(key) {
+    const rec = this.sessions.get(key)
+    if (!rec) return
+    this.sessions.delete(key)
+    rec.closed = true
+  }
+
+  /**
+   * 在一个 conversation 里跑一轮。同一 key 串行（CLI 的会话也是一次一轮）。
+   * @returns {Promise<{stopReason:string, text:string, sessionId:string}>}
+   */
+  async prompt(key, {
+    cwd,
+    model = "",
+    effort = "",
+    text,
+    signal,
+    timeoutMs = this.settings.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS,
+    onText,
+  } = {}) {
+    const rec = await this.openSession(key, cwd)
+    const prior = rec.queue || Promise.resolve()
+    const task = prior
+      .catch(() => {})
+      .then(() => this.#run(rec, { text, model, effort, signal, timeoutMs, onText }))
+    rec.queue = task
+    rec.busy = true
+    task.finally(() => {
+      if (rec.queue === task) rec.busy = false
+    }).catch(() => {})
+    return task
+  }
+
+  #args(rec, { model, effort }) {
+    const args = ["-p", "-", "-C", rec.cwd, "--output-format", "stream-json"]
+    if (rec.cliSessionId) args.push("--resume", rec.cliSessionId)
+    const wantedModel = String(model || this.settings.model || "").trim()
+    if (wantedModel && wantedModel !== DEFAULT_MODEL_ID) args.push("--model", wantedModel)
+    const wantedEffort = String(effort || this.settings.effort || "").trim()
+    if (wantedEffort) args.push("--effort", wantedEffort)
+    const mode = cliPermissionMode(this.settings.permissionMode)
+    if (mode) args.push("--permission-mode", mode)
+    return args
+  }
+
+  #run(rec, { text, model, effort, signal, timeoutMs, onText }) {
+    return new Promise((resolve, reject) => {
+      if (!this.binary?.path) {
+        reject(new AcpError("没有找到 doubao CLI。先安装 @bytedance/doubao-cli，或在插件选项里设置 binPath。", {
+          code: "cli_not_found",
+          status: 503,
+        }))
+        return
+      }
+      if (signal?.aborted) {
+        resolve({ stopReason: "cancelled", text: "", sessionId: rec.cliSessionId })
+        return
+      }
+
+      const args = this.#args(rec, { model, effort })
+      const spec = spawnSpec(this.binary, args)
+      let child
+      try {
+        child = spawn(spec.file, spec.args, {
+          cwd: rec.cwd,
+          env: process.env,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+          ...spec.options,
+        })
+      } catch (error) {
+        reject(new AcpError(`无法启动 doubao CLI：${error.message}`, { code: "spawn_failed" }))
+        return
+      }
+      this.children.add(child)
+
+      let settled = false
+      let emittedText = 0
+      let sawDelta = false
+      let resultEvent = null
+      let stderrTail = ""
+      let killedByUs = false
+
+      const cleanup = () => {
+        settled = true
+        clearTimeout(timer)
+        try { rl.close() } catch {}
+        try { signal?.removeEventListener?.("abort", onAbort) } catch {}
+        this.children.delete(child)
+        this.#armIdle()
+      }
+      const finish = (fn, value) => {
+        if (settled) return
+        cleanup()
+        fn(value)
+      }
+      const fail = (message, code) => finish(reject, new AcpError(message, { code }))
+
+      const timer = setTimeout(() => {
+        killedByUs = true
+        try { child.kill("SIGTERM") } catch {}
+        fail(`doubao -p 超时（${Math.round(timeoutMs / 1000)}s）`, "timeout")
+      }, timeoutMs)
+      timer.unref?.()
+
+      const onAbort = () => {
+        killedByUs = true
+        try { child.kill("SIGTERM") } catch {}
+        finish(resolve, { stopReason: "cancelled", text: "", sessionId: rec.cliSessionId })
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true })
+
+      child.once("error", (error) => fail(`doubao -p 启动失败：${error.message}`, "spawn_failed"))
+      child.stderr?.setEncoding?.("utf8")
+      child.stderr?.on("data", (chunk) => {
+        stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_MAX)
+      })
+
+      // 提示词走 stdin：`-p -` 表示「管道输入即完整提示词」
+      try {
+        child.stdin?.on("error", () => {})
+        child.stdin?.end(text ?? "")
+      } catch {
+        // 写不进去会在 close 里以退出码形式体现
+      }
+
+      const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
+      rl.on("line", (line) => {
+        const trimmed = line.trim()
+        // `[cli-chat] {…}` 之类的日志行也打到 stdout，只看 JSON
+        if (!trimmed.startsWith("{")) return
+        let event
+        try { event = JSON.parse(trimmed) } catch { return }
+
+        if (event.session_id && !rec.cliSessionId) rec.cliSessionId = event.session_id
+
+        if (event.type === "stream_event") {
+          const delta = event.event?.delta
+          if (event.event?.type === "content_block_delta" && delta?.type === "text_delta" && typeof delta.text === "string") {
+            sawDelta = true
+            emittedText += delta.text.length
+            onText?.(delta.text)
+          }
+          return
+        }
+        if (event.type === "assistant") {
+          // 没拿到流式增量时（例如只回了很短一段）用完整消息兜底，避免重复输出
+          if (sawDelta) return
+          for (const part of Array.isArray(event.message?.content) ? event.message.content : []) {
+            if (part?.type === "text" && typeof part.text === "string" && part.text) {
+              emittedText += part.text.length
+              onText?.(part.text)
+            }
+          }
+          return
+        }
+        if (event.type === "result") {
+          resultEvent = event
+        }
+      })
+
+      child.once("close", (code, sig) => {
+        if (settled) return
+        rec.lastUsed = Date.now()
+        if (killedByUs) {
+          finish(resolve, { stopReason: "cancelled", text: "", sessionId: rec.cliSessionId })
+          return
+        }
+        if (!resultEvent) {
+          const tail = stderrTail.trim().slice(-600)
+          const login = /login_required|请先登录|未登录/i.test(`${stderrTail}\n${tail}`)
+          fail(
+            `doubao -p 没有返回结果（退出码 ${code ?? sig ?? "unknown"}）${tail ? `：${tail}` : ""}`,
+            login ? "login_required" : "acp_exited",
+          )
+          return
+        }
+        const resultText = typeof resultEvent.result?.content === "string"
+          ? resultEvent.result.content
+          : typeof resultEvent.result === "string"
+            ? resultEvent.result
+            : ""
+        if (resultEvent.is_error) {
+          const message = resultText || resultEvent.subtype || "doubao -p 返回错误"
+          finish(reject, new AcpError(String(message).slice(0, 800), { code: "acp_error" }))
+          return
+        }
+        // 完全没有增量也没有文本时，把 result 里的成品补出去
+        if (!sawDelta && emittedText === 0 && resultText) onText?.(resultText)
+        finish(resolve, {
+          stopReason: resultEvent.subtype === "max_tokens" ? "max_tokens" : "end_turn",
+          text: resultText,
+          sessionId: rec.cliSessionId,
+        })
+      })
+    })
+  }
+
+  #armIdle() {
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    const ms = this.settings.idleTimeoutMs
+    if (!(ms > 0)) return
+    this.idleTimer = setTimeout(() => {
+      if ([...this.sessions.values()].some((s) => s.busy)) return this.#armIdle()
+      // 会话记录要留着：`--resume` 靠它续上下文，只回收进程
+      this.idleTimer = null
+    }, ms)
+    this.idleTimer.unref?.()
+  }
+
+  async dispose() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = null
+    }
+    for (const child of [...this.children]) {
+      try { child.kill("SIGTERM") } catch {}
+    }
+    this.children.clear()
+    this.sessions.clear()
+  }
+}
+
+/** 这些 ACP 报错说明协议链路本身不可用，不是这一轮的临时抖动 */
+const HARD_FAILURES = new Set(["acp_error", "acp_session"])
+const SOFT_FAILURES = new Set(["acp_timeout", "acp_exited", "acp_closed", "spawn_failed"])
+
+/** 判断一次 ACP 失败是否意味着「这条链路别用了」 */
+export function shouldDegradeAcp(error, strikes = 1) {
+  const code = String(error?.code ?? "")
+  const message = String(error?.message ?? "")
+  // 2.41.1 的 session/new 硬伤：{"code":-32603,"message":"\"invalid argument\""}
+  if (/invalid argument/i.test(message) || /-32603/.test(message)) return true
+  if (HARD_FAILURES.has(code)) return true
+  if (SOFT_FAILURES.has(code) && strikes >= 2) return true
+  return false
+}
+
+/**
+ * 先走 ACP，遇到上面那些硬伤就整体切到 `doubao -p`，并发给用户一句
+ * 可读的日志。切换是黏性的：CLI 侧的缺陷不会在下一轮自愈，反复试
+ * ACP 只会让每次对话都多等一个 30 秒超时。
+ */
+export class HybridPool {
+  constructor({ binary, settings = {}, log } = {}) {
+    this.settings = settings
+    this.log = log
+    this.acp = new DoubaoAcpPool({ binary, settings, log })
+    this.cli = new DoubaoCliPool({ binary, settings, log })
+    this.useCli = false
+    this.strikes = 0
+  }
+
+  get binary() {
+    return this.acp.binary
+  }
+
+  set binary(value) {
+    this.acp.binary = value
+    this.cli.binary = value
+  }
+
+  get sessions() {
+    return this.useCli ? this.cli.sessions : this.acp.sessions
+  }
+
+  get conn() {
+    return this.useCli ? this.cli.conn : this.acp.conn
+  }
+
+  get transport() {
+    return this.useCli ? "cli" : "acp"
+  }
+
+  async ensure() {
+    return this.useCli ? this.cli.ensure() : this.acp.ensure()
+  }
+
+  async openSession(key, cwd) {
+    return this.useCli ? this.cli.openSession(key, cwd) : this.acp.openSession(key, cwd)
+  }
+
+  async closeSession(key) {
+    return this.useCli ? this.cli.closeSession(key) : this.acp.closeSession(key)
+  }
+
+  async prompt(key, options = {}) {
+    if (this.useCli) return this.cli.prompt(key, options)
+    try {
+      const result = await this.acp.prompt(key, options)
+      // 一次成功就说明链路是好的，软失败计数归零
+      this.strikes = 0
+      return result
+    } catch (error) {
+      this.strikes += 1
+      if (!shouldDegradeAcp(error, this.strikes)) throw error
+      this.useCli = true
+      this.log?.(
+        `doubao ACP 不可用（${error?.message ?? error}），已切到 doubao -p 非交互通道；ACP 恢复前都会走这条链路。`,
+        "warning",
+      )
+      // ACP 的会话 ID 在这条链路上没有意义，清掉避免 fullContext 误判成「已有上下文」
+      this.acp.sessions.clear()
+      // 首轮的 prompt 里带了完整上下文，直接重发即可
+      return this.cli.prompt(key, options)
+    }
+  }
+
+  async dispose() {
+    this.useCli = false
+    this.strikes = 0
+    await Promise.allSettled([
+      this.acp.dispose().catch(() => {}),
+      this.cli.dispose().catch(() => {}),
+    ])
+  }
+}

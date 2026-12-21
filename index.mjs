@@ -60,7 +60,8 @@ import {
   startLogin,
   waitForAuth,
 } from "./src/cli.mjs"
-import { DoubaoAcpPool, registerPool } from "./src/acp.mjs"
+import { registerPool } from "./src/acp.mjs"
+import { HybridPool } from "./src/cli-pool.mjs"
 import { createFetch, chatHeaders } from "./src/chat.mjs"
 import { launchLoginBrowser, setBrowserPath, waitForLoginCookies } from "./src/browser-login.mjs"
 import { cookieHeaderFromCookies, readWebQuota } from "./src/webquota.mjs"
@@ -76,7 +77,12 @@ function positive(value, fallback) {
 }
 
 function normalizeSettings(options = {}) {
-  const permissionModes = new Set(["default", "auto", "plan", "bypass_permissions"])
+  // 前四个是插件/Codex 的档位命名；后三个是 doubao CLI 的原生取值。
+  // 两者都接受，最终都会经 cliPermissionMode() 映射成 CLI 认的值。
+  const permissionModes = new Set([
+    "default", "auto", "plan", "bypass_permissions",
+    "ask_always", "ask_risky", "always_allow",
+  ])
   const approveModes = new Set(["none", "read", "workspace", "all"])
   return {
     binPath: typeof options?.binPath === "string" ? options.binPath.trim() : "",
@@ -134,7 +140,9 @@ export const DoubaoAcpPlugin = async (ctx = {}, options = {}) => {
 
   setBrowserPath(settings.browserPath)
   let binary = findDoubaoBinary({ explicit: settings.binPath })
-  const pool = registerPool(new DoubaoAcpPool({ binary, settings, log }))
+  // HybridPool：优先 `doubao acp serve`；遇到 2.41.1 上 session/new 的
+  // `-32603 invalid argument` 这类链路级故障时，自动落到 `doubao -p`。
+  const pool = registerPool(new HybridPool({ binary, settings, log }))
 
   const refreshBinary = () => {
     const found = findDoubaoBinary({ explicit: settings.binPath })
