@@ -256,3 +256,78 @@ test("DoubaoCliPool 长任务里持续有 cli-chat 输出时不会误判卡死",
   assert.equal(result.stopReason, "end_turn")
   assert.match(result.text, /首次。/)
 })
+
+test("DoubaoCliPool 跨会话也限流：第二个会话要等第一个跑完", async () => {
+  const argvFile = path.join(tmpDir(), "argv.log")
+  process.env.MOCK_DOUBAO_ARGV_FILE = argvFile
+  process.env.MOCK_DOUBAO_CLI_SLOW_MS = "1200" // 让每个 -p 跑得够久，确保重叠
+  try {
+    const logs = []
+    const pool = new DoubaoCliPool({
+      binary: BINARY,
+      settings: settings({ cliMaxConcurrency: 1 }),
+      log: (line) => logs.push(line),
+    })
+    const t0 = Date.now()
+    const [a, b] = await Promise.all([
+      pool.prompt("conv-a", { cwd: tmpDir(), text: "A", onText: () => {} }),
+      pool.prompt("conv-b", { cwd: tmpDir(), text: "B", onText: () => {} }),
+    ])
+    await pool.dispose()
+    assert.equal(a.stopReason, "end_turn")
+    assert.equal(b.stopReason, "end_turn")
+    // 两个 1.2s 的任务串行至少 2.4s；并发则约 1.2s
+    assert.ok(Date.now() - t0 >= 2300, `应当串行执行，实际 ${Date.now() - t0}ms`)
+    assert.ok(logs.some((l) => /排队中/.test(l)), "第二个请求应当记录排队")
+  } finally {
+    delete process.env.MOCK_DOUBAO_CLI_SLOW_MS
+    delete process.env.MOCK_DOUBAO_ARGV_FILE
+  }
+})
+
+test("DoubaoCliPool 排队中被取消的请求不会真的启动 CLI", async () => {
+  process.env.MOCK_DOUBAO_CLI_SLOW_MS = "1500"
+  try {
+    const pool = new DoubaoCliPool({
+      binary: BINARY,
+      settings: settings({ cliMaxConcurrency: 1 }),
+      log: () => {},
+    })
+    const ac = new AbortController()
+    const first = pool.prompt("conv-1", { cwd: tmpDir(), text: "1", onText: () => {} })
+    // 等第一个真正开始跑，再把第二个塞进队列并立刻取消
+    await new Promise((r) => setTimeout(r, 200))
+    const second = pool.prompt("conv-2", { cwd: tmpDir(), text: "2", onText: () => {}, signal: ac.signal })
+    await new Promise((r) => setTimeout(r, 100))
+    ac.abort()
+    const r2 = await second
+    const childrenAfter = pool.children.size
+    await first
+    await pool.dispose()
+    assert.equal(r2.stopReason, "cancelled")
+    assert.equal(childrenAfter, 1, "取消的请求不应再多起一个 CLI 进程")
+  } finally {
+    delete process.env.MOCK_DOUBAO_CLI_SLOW_MS
+  }
+})
+
+test("DoubaoCliPool 并发上限放宽到 2 时两个会话可以并行", async () => {
+  process.env.MOCK_DOUBAO_CLI_SLOW_MS = "1200"
+  try {
+    const pool = new DoubaoCliPool({
+      binary: BINARY,
+      settings: settings({ cliMaxConcurrency: 2 }),
+      log: () => {},
+    })
+    const t0 = Date.now()
+    await Promise.all([
+      pool.prompt("conv-x", { cwd: tmpDir(), text: "X", onText: () => {} }),
+      pool.prompt("conv-y", { cwd: tmpDir(), text: "Y", onText: () => {} }),
+    ])
+    await pool.dispose()
+    const elapsed = Date.now() - t0
+    assert.ok(elapsed < 2200, `应当并行执行，实际 ${elapsed}ms`)
+  } finally {
+    delete process.env.MOCK_DOUBAO_CLI_SLOW_MS
+  }
+})

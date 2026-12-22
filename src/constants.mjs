@@ -48,6 +48,12 @@ export const DEFAULT_CLI_FIRST_EVENT_TIMEOUT_MS = 2 * 60_000
 export const DEFAULT_CLI_IDLE_TIMEOUT_MS = 10 * 60_000
 /** 长任务每隔多久在日志里报一次进度 */
 export const CLI_PROGRESS_LOG_MS = 30_000
+/**
+ * 同一时间最多跑几个 `doubao -p`。
+ * 每个 `-p` 都是一次完整的 agent 引导（几十个 MCP 工具 + 远程 skill 安装），
+ * 多个并发会互相抢 CPU 和共享后台服务，结果是谁都慢得像卡住。
+ */
+export const DEFAULT_CLI_MAX_CONCURRENCY = 1
 /** 进程空闲多久后回收 */
 export const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000
 /** 模型列表缓存多久 */

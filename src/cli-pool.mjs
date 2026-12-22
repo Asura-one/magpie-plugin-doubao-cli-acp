@@ -40,6 +40,7 @@ import {
   CLI_PROGRESS_LOG_MS,
   DEFAULT_CLI_FIRST_EVENT_TIMEOUT_MS,
   DEFAULT_CLI_IDLE_TIMEOUT_MS,
+  DEFAULT_CLI_MAX_CONCURRENCY,
   DEFAULT_MODEL_ID,
   DEFAULT_PROMPT_TIMEOUT_MS,
 } from "./constants.mjs"
@@ -67,6 +68,40 @@ export class DoubaoCliPool {
     this.conn = null
     this.children = new Set()
     this.idleTimer = null
+    // 全局并发闸门：跨会话也要限流，不然多个 agent 同时打过来就是 N 倍引导开销
+    this.maxConcurrency = Math.max(1, Number(settings.cliMaxConcurrency) || DEFAULT_CLI_MAX_CONCURRENCY)
+    this.active = 0
+    this.waiters = []
+  }
+
+  /** 拿一个执行名额；排队期间被取消就直接放弃 */
+  async #acquire(signal) {
+    if (this.active < this.maxConcurrency) {
+      this.active++
+      return
+    }
+    await new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, signal, onAbort: null }
+      if (signal?.aborted) return reject(Object.assign(new Error("cancelled"), { code: "cancelled" }))
+      waiter.onAbort = () => {
+        const i = this.waiters.indexOf(waiter)
+        if (i >= 0) this.waiters.splice(i, 1)
+        reject(Object.assign(new Error("cancelled"), { code: "cancelled" }))
+      }
+      signal?.addEventListener?.("abort", waiter.onAbort, { once: true })
+      this.waiters.push(waiter)
+      this.log?.(`doubao -p 排队中 · 前面还有 ${this.waiters.length} 个（并发上限 ${this.maxConcurrency}）`)
+    })
+    this.active++
+  }
+
+  #release() {
+    this.active = Math.max(0, this.active - 1)
+    const next = this.waiters.shift()
+    if (next) {
+      next.signal?.removeEventListener?.("abort", next.onAbort)
+      next.resolve()
+    }
   }
 
   async ensure() {
@@ -115,7 +150,21 @@ export class DoubaoCliPool {
     const prior = rec.queue || Promise.resolve()
     const task = prior
       .catch(() => {})
-      .then(() => this.#run(rec, { text, model, effort, signal, timeoutMs, onText }))
+      .then(async () => {
+        try {
+          await this.#acquire(signal)
+        } catch (error) {
+          if (error?.code === "cancelled" || signal?.aborted) {
+            return { stopReason: "cancelled", text: "", sessionId: rec.cliSessionId }
+          }
+          throw error
+        }
+        try {
+          return await this.#run(rec, { text, model, effort, signal, timeoutMs, onText })
+        } finally {
+          this.#release()
+        }
+      })
     rec.queue = task
     rec.busy = true
     task.finally(() => {
@@ -384,6 +433,12 @@ export class DoubaoCliPool {
     }
     this.children.clear()
     this.sessions.clear()
+    // 排着队的请求别让它们永远挂着
+    for (const w of this.waiters.splice(0)) {
+      w.signal?.removeEventListener?.("abort", w.onAbort)
+      w.reject(Object.assign(new Error("disposed"), { code: "cancelled" }))
+    }
+    this.active = 0
   }
 }
 

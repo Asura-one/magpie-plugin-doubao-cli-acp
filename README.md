@@ -200,6 +200,11 @@ magpie plugin options /path/to/magpie-plugin-doubao-cli-acp '{"autoApprove":"wor
 | `promptTimeoutMs` | `1800000` | 单轮 prompt 超时 |
 | `cliFirstEventTimeoutMs` | `120000` | 回退通道启动后多久必须吐出第一行输出，`0` 表示关闭 |
 | `cliIdleTimeoutMs` | `600000` | 回退通道连续多久没有任何输出就判定卡死，`0` 表示关闭 |
+| `cliMaxConcurrency` | `1` | 同一时间最多跑几个 `doubao -p`，多出来的排队；排队中被取消的请求不会再起进程 |
+
+`cliMaxConcurrency` 默认 1 的理由：每个 `doubao -p` 都是一次完整的 agent 引导（几十个 MCP 工具、远程 skill 安装、上下文装配），
+几个一起跑会互相抢 CPU 和共享后台服务，结果是每一个都慢得像卡住，然后一起撞上超时。
+如果你的机器性能够、而且确实需要多个 agent 同时用这个 provider，可以调到 2。
 
 `cliFirstEventTimeoutMs` 和 `cliIdleTimeoutMs` 是回退通道（`doubao -p`）的两级看门狗。
 `-p` 形态下一次普通请求在吐第一个字之前可能安静 60 秒以上（上下文装配、MCP 工具清单加载），

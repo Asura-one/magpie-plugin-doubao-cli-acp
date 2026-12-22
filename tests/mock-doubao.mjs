@@ -248,6 +248,10 @@ if (argv[0] === "-p") {
     await new Promise(() => {})
   }
 
+  // 模拟真实的引导耗时：init 已出，但要等一会儿才开始吐字
+  const slowMs = Number(process.env.MOCK_DOUBAO_CLI_SLOW_MS || 0)
+  if (slowMs > 0) await new Promise((r) => setTimeout(r, slowMs))
+
   if (process.env.MOCK_DOUBAO_CLI_ERROR === "1") {
     console.log(JSON.stringify({
       type: "result",

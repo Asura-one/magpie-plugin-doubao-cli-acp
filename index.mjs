@@ -38,6 +38,7 @@ import {
   API_BASE,
   DEFAULT_CLI_FIRST_EVENT_TIMEOUT_MS,
   DEFAULT_CLI_IDLE_TIMEOUT_MS,
+  DEFAULT_CLI_MAX_CONCURRENCY,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MODEL_ID,
@@ -115,6 +116,7 @@ function normalizeSettings(options = {}) {
       DEFAULT_CLI_FIRST_EVENT_TIMEOUT_MS,
     ),
     cliIdleTimeoutMs: nonNegative(options?.cliIdleTimeoutMs, DEFAULT_CLI_IDLE_TIMEOUT_MS),
+    cliMaxConcurrency: positive(options?.cliMaxConcurrency, DEFAULT_CLI_MAX_CONCURRENCY),
     maxPromptChars: positive(options?.maxPromptChars, 240_000),
   }
 }
