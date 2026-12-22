@@ -35,6 +35,19 @@ export const DEFAULT_OUTPUT_TOKENS = 64_000
 
 /** 一次 prompt 最长等多久（豆包 CLI 的 agent 可能执行很久） */
 export const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
+/**
+ * CLI 启动后多久必须吐出第一行输出。
+ * `-p` 形态下 init 通常 1~2 秒，卡在这里多半是共享后台服务出了问题。
+ */
+export const DEFAULT_CLI_FIRST_EVENT_TIMEOUT_MS = 2 * 60_000
+/**
+ * 连续多久完全没有输出就判定卡死。
+ * 一次普通请求在出第一个字之前可能安静 60 秒以上（上下文装配、MCP 工具清单），
+ * 但那之后只要有进展就会有行输出，所以静默 10 分钟基本等同于挂住了。
+ */
+export const DEFAULT_CLI_IDLE_TIMEOUT_MS = 10 * 60_000
+/** 长任务每隔多久在日志里报一次进度 */
+export const CLI_PROGRESS_LOG_MS = 30_000
 /** 进程空闲多久后回收 */
 export const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000
 /** 模型列表缓存多久 */

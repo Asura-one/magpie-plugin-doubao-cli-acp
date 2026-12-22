@@ -229,6 +229,10 @@ if (argv[0] === "-p") {
     })
   }
 
+  // 测试看门狗：完全不输出，或不退出
+  const silentMs = Number(process.env.MOCK_DOUBAO_CLI_SILENT_MS || 0)
+  if (silentMs > 0) await new Promise((r) => setTimeout(r, silentMs))
+
   const resumed = readFlag("--resume")
   const sessionId = resumed || `mock-cli-session-${process.pid}`
   const mode = readFlag("--permission-mode")
@@ -237,6 +241,12 @@ if (argv[0] === "-p") {
   // stdout 里混日志行：插件必须过滤掉，否则解析会崩
   console.log(`[cli-chat] {"level":"info","eventName":"cli_dispatch_authorization"}`)
   console.log(JSON.stringify({ type: "system", subtype: "init", session_id: sessionId }))
+
+  // 卡死：已经 init 过（第一行看门狗放行），之后既不出字也不退出
+  if (process.env.MOCK_DOUBAO_CLI_STALL === "1") {
+    setInterval(() => {}, 1000)
+    await new Promise(() => {})
+  }
 
   if (process.env.MOCK_DOUBAO_CLI_ERROR === "1") {
     console.log(JSON.stringify({

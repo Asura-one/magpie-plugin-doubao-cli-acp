@@ -31,6 +31,9 @@ function settings(overrides = {}) {
     allowDelete: false,
     idleTimeoutMs: 0,
     promptTimeoutMs: 20_000,
+    // 默认关掉两级看门狗，单个用例按需开
+    cliFirstEventTimeoutMs: 0,
+    cliIdleTimeoutMs: 0,
     maxPromptChars: 240_000,
     ...overrides,
   }
@@ -187,4 +190,69 @@ test("降级后整条 Responses 链路仍能出文本", async () => {
   } finally {
     delete process.env.MOCK_DOUBAO_ACP_BROKEN
   }
+})
+
+test("DoubaoCliPool 等不到第一行输出就快速失败，不等满总超时", async () => {
+  const cwd = tmpDir()
+  process.env.MOCK_DOUBAO_CLI_SILENT_MS = "8000"
+  try {
+    const pool = new DoubaoCliPool({
+      binary: BINARY,
+      settings: settings({ cliFirstEventTimeoutMs: 400 }),
+      log: () => {},
+    })
+    const t0 = Date.now()
+    await assert.rejects(
+      () => pool.prompt("conv", { cwd, text: "你好", onText: () => {} }),
+      (error) => {
+        assert.equal(error.code, "timeout")
+        assert.match(error.message, /启动后 0s 没有任何输出|没有任何输出/)
+        assert.match(error.message, /service-stop/) // 提示怎么排查共享后台服务
+        return true
+      },
+    )
+    assert.ok(Date.now() - t0 < 5000, "应该远早于 20s 的总超时失败")
+    await pool.dispose()
+  } finally {
+    delete process.env.MOCK_DOUBAO_CLI_SILENT_MS
+  }
+})
+
+test("DoubaoCliPool 中途长时间静默判定卡死，报出最后事件", async () => {
+  const cwd = tmpDir()
+  process.env.MOCK_DOUBAO_CLI_STALL = "1"
+  try {
+    const pool = new DoubaoCliPool({
+      binary: BINARY,
+      settings: settings({ cliIdleTimeoutMs: 600 }),
+      log: () => {},
+    })
+    await assert.rejects(
+      () => pool.prompt("conv", { cwd, text: "你好", onText: () => {} }),
+      (error) => {
+        assert.equal(error.code, "timeout")
+        assert.match(error.message, /判定卡死/)
+        assert.match(error.message, /最后事件/)
+        return true
+      },
+    )
+    await pool.dispose()
+  } finally {
+    delete process.env.MOCK_DOUBAO_CLI_STALL
+  }
+})
+
+test("DoubaoCliPool 长任务里持续有 cli-chat 输出时不会误判卡死", async () => {
+  const cwd = tmpDir()
+  // mock 正常吐字，只是把首行阈值和静默阈值压到极短；
+  // 只要还有输出就应该正常结束，不能被看门狗打断
+  const pool = new DoubaoCliPool({
+    binary: BINARY,
+    settings: settings({ cliFirstEventTimeoutMs: 3000, cliIdleTimeoutMs: 1500 }),
+    log: () => {},
+  })
+  const result = await pool.prompt("conv", { cwd, text: "你好", onText: () => {} })
+  await pool.dispose()
+  assert.equal(result.stopReason, "end_turn")
+  assert.match(result.text, /首次。/)
 })

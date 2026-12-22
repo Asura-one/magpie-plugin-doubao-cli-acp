@@ -36,6 +36,8 @@
 import { pathToFileURL } from "node:url"
 import {
   API_BASE,
+  DEFAULT_CLI_FIRST_EVENT_TIMEOUT_MS,
+  DEFAULT_CLI_IDLE_TIMEOUT_MS,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MODEL_ID,
@@ -76,6 +78,13 @@ function positive(value, fallback) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback
 }
 
+/** 允许 0：0 表示「关掉这项超时」 */
+function nonNegative(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
+}
+
 function normalizeSettings(options = {}) {
   // 前四个是插件/Codex 的档位命名；后三个是 doubao CLI 的原生取值。
   // 两者都接受，最终都会经 cliPermissionMode() 映射成 CLI 认的值。
@@ -100,6 +109,12 @@ function normalizeSettings(options = {}) {
     outputTokens: positive(options?.outputTokens, DEFAULT_OUTPUT_TOKENS),
     idleTimeoutMs: positive(options?.idleTimeoutMs, DEFAULT_IDLE_TIMEOUT_MS),
     promptTimeoutMs: positive(options?.promptTimeoutMs, DEFAULT_PROMPT_TIMEOUT_MS),
+    // 两级看门狗：0 表示关掉（老用户没有这两个选项时用默认值）
+    cliFirstEventTimeoutMs: nonNegative(
+      options?.cliFirstEventTimeoutMs,
+      DEFAULT_CLI_FIRST_EVENT_TIMEOUT_MS,
+    ),
+    cliIdleTimeoutMs: nonNegative(options?.cliIdleTimeoutMs, DEFAULT_CLI_IDLE_TIMEOUT_MS),
     maxPromptChars: positive(options?.maxPromptChars, 240_000),
   }
 }

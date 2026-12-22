@@ -198,6 +198,13 @@ magpie plugin options /path/to/magpie-plugin-doubao-cli-acp '{"autoApprove":"wor
 | `outputTokens` | `64000` | 声明给 agent 的输出上限 |
 | `idleTimeoutMs` | `600000` | ACP 进程空闲回收时间 |
 | `promptTimeoutMs` | `1800000` | 单轮 prompt 超时 |
+| `cliFirstEventTimeoutMs` | `120000` | 回退通道启动后多久必须吐出第一行输出，`0` 表示关闭 |
+| `cliIdleTimeoutMs` | `600000` | 回退通道连续多久没有任何输出就判定卡死，`0` 表示关闭 |
+
+`cliFirstEventTimeoutMs` 和 `cliIdleTimeoutMs` 是回退通道（`doubao -p`）的两级看门狗。
+`-p` 形态下一次普通请求在吐第一个字之前可能安静 60 秒以上（上下文装配、MCP 工具清单加载），
+所以不能拿「多久没出字」当卡死；但真的挂住时是一行输出都没有，这时等满 30 分钟毫无意义。
+第一行都没等到通常意味着共享后台服务出了问题，报错里会直接给出排查命令。
 
 `permissionMode` 映射（`doubao` 只认右边三个值，早期版本把左边原样传过去，
 非法值被静默忽略，等于设置没生效）：

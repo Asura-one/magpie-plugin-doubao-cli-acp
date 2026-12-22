@@ -36,7 +36,13 @@
 
 import { spawn } from "node:child_process"
 import readline from "node:readline"
-import { DEFAULT_MODEL_ID, DEFAULT_PROMPT_TIMEOUT_MS } from "./constants.mjs"
+import {
+  CLI_PROGRESS_LOG_MS,
+  DEFAULT_CLI_FIRST_EVENT_TIMEOUT_MS,
+  DEFAULT_CLI_IDLE_TIMEOUT_MS,
+  DEFAULT_MODEL_ID,
+  DEFAULT_PROMPT_TIMEOUT_MS,
+} from "./constants.mjs"
 import { AcpError, DoubaoAcpPool } from "./acp.mjs"
 import { spawnSpec } from "./cli.mjs"
 import { cliPermissionMode } from "./pure.mjs"
@@ -167,10 +173,26 @@ export class DoubaoCliPool {
       let resultEvent = null
       let stderrTail = ""
       let killedByUs = false
+      // 看门狗用：最后一次收到任何 stdout 的时间，以及最后见到的事件名
+      const startedAt = Date.now()
+      let lastActivityAt = startedAt
+      let lastEvent = ""
+      let firstLineSeen = false
+      // 三个看门狗句柄先占位，cleanup 里无条件清（clearTimeout(null) 是空操作）
+      let firstTimer = null
+      let idleWatch = null
+      let progressTimer = null
+      const describeProgress = () => {
+        const secs = Math.round((Date.now() - startedAt) / 1000)
+        return `已 ${secs}s · 最后事件 ${lastEvent || "无"} · 已输出 ${emittedText} 字`
+      }
 
       const cleanup = () => {
         settled = true
         clearTimeout(timer)
+        clearTimeout(firstTimer)
+        clearInterval(idleWatch)
+        clearInterval(progressTimer)
         try { rl.close() } catch {}
         try { signal?.removeEventListener?.("abort", onAbort) } catch {}
         this.children.delete(child)
@@ -186,9 +208,53 @@ export class DoubaoCliPool {
       const timer = setTimeout(() => {
         killedByUs = true
         try { child.kill("SIGTERM") } catch {}
-        fail(`doubao -p 超时（${Math.round(timeoutMs / 1000)}s）`, "timeout")
+        fail(
+          `doubao -p 超时（${Math.round(timeoutMs / 1000)}s，${describeProgress()}）`,
+          "timeout",
+        )
       }, timeoutMs)
       timer.unref?.()
+
+      // 第一行输出都没等到：多半是共享后台服务卡住，早失败比等半小时好
+      const firstMs = this.settings.cliFirstEventTimeoutMs ?? DEFAULT_CLI_FIRST_EVENT_TIMEOUT_MS
+      if (firstMs > 0) {
+        firstTimer = setTimeout(() => {
+          if (firstLineSeen || settled) return
+          killedByUs = true
+          try { child.kill("SIGTERM") } catch {}
+          fail(
+            `doubao -p 启动后 ${Math.round(firstMs / 1000)}s 没有任何输出` +
+              `（进程已起但既没有 init 也没有日志行，通常是共享后台服务异常：` +
+              `可先 doubao --service-stop，再杀掉残留的 doubao --type=service 进程后重试）`,
+            "timeout",
+          )
+        }, firstMs)
+        firstTimer.unref?.()
+      }
+
+      // 静默看门狗：只要有行输出就当作还在干活，长时间一个字都没有才判卡死
+      const idleMs = this.settings.cliIdleTimeoutMs ?? DEFAULT_CLI_IDLE_TIMEOUT_MS
+      if (idleMs > 0) {
+        idleWatch = setInterval(() => {
+          if (settled) return
+          const quiet = Date.now() - lastActivityAt
+          if (quiet < idleMs) return
+          killedByUs = true
+          try { child.kill("SIGTERM") } catch {}
+          fail(
+            `doubao -p 连续 ${Math.round(quiet / 1000)}s 没有任何输出，判定卡死（${describeProgress()}）`,
+            "timeout",
+          )
+        }, Math.min(5000, Math.max(1000, Math.round(idleMs / 4))))
+        idleWatch.unref?.()
+      }
+
+      // 长任务看不见进度很难受：每 30 秒往日志里报一次最后事件
+      progressTimer = setInterval(() => {
+        if (settled) return
+        this.log?.(`doubao -p 进行中 · ${describeProgress()}`)
+      }, CLI_PROGRESS_LOG_MS)
+      progressTimer.unref?.()
 
       const onAbort = () => {
         killedByUs = true
@@ -214,10 +280,23 @@ export class DoubaoCliPool {
       const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
       rl.on("line", (line) => {
         const trimmed = line.trim()
+        if (!trimmed) return
+        // 任何一行都算"还在动"：CLI 在跑长任务时会不停打 [cli-chat] 进度事件
+        lastActivityAt = Date.now()
+        firstLineSeen = true
+        // `[cli-chat] {…}` 是 CLI 自己的进度日志，不参与解析，只用来判断活没活
+        if (trimmed.startsWith("[cli-chat]")) {
+          try {
+            const meta = JSON.parse(trimmed.slice("[cli-chat]".length).trim())
+            if (meta?.eventName) lastEvent = String(meta.eventName)
+          } catch {}
+          return
+        }
         // `[cli-chat] {…}` 之类的日志行也打到 stdout，只看 JSON
         if (!trimmed.startsWith("{")) return
         let event
         try { event = JSON.parse(trimmed) } catch { return }
+        if (event?.type) lastEvent = String(event.type)
 
         if (event.session_id && !rec.cliSessionId) rec.cliSessionId = event.session_id
 
