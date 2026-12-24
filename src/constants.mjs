@@ -33,8 +33,8 @@ export const DEFAULT_MODEL_ID = "auto"
 export const DEFAULT_CONTEXT_WINDOW = 200_000
 export const DEFAULT_OUTPUT_TOKENS = 64_000
 
-/** 一次 prompt 最长等多久（豆包 CLI 的 agent 可能执行很久） */
-export const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
+/** 一次 prompt 最长等多久。实测重任务 30 分钟能跑 ~690 次 bash 还没完，给到 60 分钟；到点后已产出的内容按截断返回 */
+export const DEFAULT_PROMPT_TIMEOUT_MS = 60 * 60_000
 /**
  * CLI 启动后多久必须吐出第一行输出。
  * `-p` 形态下 init 通常 1~2 秒，卡在这里多半是共享后台服务出了问题。

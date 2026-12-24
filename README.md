@@ -197,7 +197,7 @@ magpie plugin options /path/to/magpie-plugin-doubao-cli-acp '{"autoApprove":"wor
 | `contextWindow` | `200000` | 声明给 agent 的上下文窗口 |
 | `outputTokens` | `64000` | 声明给 agent 的输出上限 |
 | `idleTimeoutMs` | `600000` | ACP 进程空闲回收时间 |
-| `promptTimeoutMs` | `1800000` | 单轮 prompt 超时 |
+| `promptTimeoutMs` | `3600000` | 单轮 prompt 超时；到点后已产出的内容按截断返回，不会丢 |
 | `cliFirstEventTimeoutMs` | `120000` | 回退通道启动后多久必须吐出第一行输出，`0` 表示关闭 |
 | `cliIdleTimeoutMs` | `600000` | 回退通道连续多久没有任何输出就判定卡死，`0` 表示关闭 |
 | `cliMaxConcurrency` | `1` | 同一时间最多跑几个 `doubao -p`，多出来的排队；排队中被取消的请求不会再起进程 |
