@@ -218,6 +218,8 @@ export class DoubaoCliPool {
 
       let settled = false
       let emittedText = 0
+      // 攒一份已产出的正文：超时/看门狗中止时用它做截断返回，别让半小时的活白干
+      let accumulated = ""
       let sawDelta = false
       let resultEvent = null
       let stderrTail = ""
@@ -234,6 +236,28 @@ export class DoubaoCliPool {
       const describeProgress = () => {
         const secs = Math.round((Date.now() - startedAt) / 1000)
         return `已 ${secs}s · 最后事件 ${lastEvent || "无"} · 已输出 ${emittedText} 字`
+      }
+      const emit = (chunk) => {
+        if (typeof chunk !== "string" || !chunk) return
+        emittedText += chunk.length
+        accumulated += chunk
+        onText?.(chunk)
+      }
+      // 超出时长预算但已经吐了正文：把已有的当结果交出去，标成截断。
+      // 抛错会让上游当失败重试，同一份活从头再跑一遍，等于白烧半小时。
+      const partialResult = (reason) => {
+        const secs = Math.round((Date.now() - startedAt) / 1000)
+        this.log?.(
+          `doubao -p ${reason}，已产出 ${accumulated.length} 字，按截断内容返回（未完成）`,
+        )
+        finish(resolve, {
+          stopReason: "timeout",
+          text: accumulated,
+          sessionId: rec.cliSessionId,
+          truncated: true,
+          elapsedMs: Date.now() - startedAt,
+          note: `本次执行 ${secs}s 到达时长上限，以下内容是已完成部分`,
+        })
       }
 
       const cleanup = () => {
@@ -257,6 +281,7 @@ export class DoubaoCliPool {
       const timer = setTimeout(() => {
         killedByUs = true
         try { child.kill("SIGTERM") } catch {}
+        if (accumulated) return partialResult(`超时（${Math.round(timeoutMs / 1000)}s）`)
         fail(
           `doubao -p 超时（${Math.round(timeoutMs / 1000)}s，${describeProgress()}）`,
           "timeout",
@@ -290,6 +315,7 @@ export class DoubaoCliPool {
           if (quiet < idleMs) return
           killedByUs = true
           try { child.kill("SIGTERM") } catch {}
+          if (accumulated) return partialResult(`连续 ${Math.round(quiet / 1000)}s 无输出，判定卡死`)
           fail(
             `doubao -p 连续 ${Math.round(quiet / 1000)}s 没有任何输出，判定卡死（${describeProgress()}）`,
             "timeout",
@@ -353,8 +379,7 @@ export class DoubaoCliPool {
           const delta = event.event?.delta
           if (event.event?.type === "content_block_delta" && delta?.type === "text_delta" && typeof delta.text === "string") {
             sawDelta = true
-            emittedText += delta.text.length
-            onText?.(delta.text)
+            emit(delta.text)
           }
           return
         }
@@ -363,8 +388,7 @@ export class DoubaoCliPool {
           if (sawDelta) return
           for (const part of Array.isArray(event.message?.content) ? event.message.content : []) {
             if (part?.type === "text" && typeof part.text === "string" && part.text) {
-              emittedText += part.text.length
-              onText?.(part.text)
+              emit(part.text)
             }
           }
           return

@@ -248,6 +248,19 @@ if (argv[0] === "-p") {
     await new Promise(() => {})
   }
 
+  // 吐一段字之后挂住不动：模拟「长任务跑到一半被时长上限掐掉」
+  if (process.env.MOCK_DOUBAO_CLI_TEXT_THEN_HANG === "1") {
+    for (const piece of ["已经干了一半的活", "，剩下的没跑完。"]) {
+      console.log(JSON.stringify({
+        type: "stream_event",
+        session_id: sessionId,
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: piece } },
+      }))
+    }
+    setInterval(() => {}, 1000)
+    await new Promise(() => {})
+  }
+
   // 模拟真实的引导耗时：init 已出，但要等一会儿才开始吐字
   const slowMs = Number(process.env.MOCK_DOUBAO_CLI_SLOW_MS || 0)
   if (slowMs > 0) await new Promise((r) => setTimeout(r, slowMs))

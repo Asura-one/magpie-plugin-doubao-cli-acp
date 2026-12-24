@@ -242,6 +242,32 @@ test("DoubaoCliPool 中途长时间静默判定卡死，报出最后事件", asy
   }
 })
 
+test("DoubaoCliPool 长任务跑到时长上限时，把已产出内容截断返回而不是抛错", async () => {
+  const cwd = tmpDir()
+  process.env.MOCK_DOUBAO_CLI_TEXT_THEN_HANG = "1"
+  try {
+    const pool = new DoubaoCliPool({
+      binary: BINARY,
+      settings: settings({ promptTimeoutMs: 800, cliIdleTimeoutMs: 60_000 }),
+      log: () => {},
+    })
+    let streamed = ""
+    const result = await pool.prompt("conv", {
+      cwd,
+      text: "你好",
+      onText: (chunk) => { streamed += chunk },
+    })
+    // 关键：不抛 timeout 错，而是当成「不完整的结果」交出去
+    assert.equal(result.stopReason, "timeout")
+    assert.equal(result.truncated, true)
+    assert.equal(result.text, "已经干了一半的活，剩下的没跑完。")
+    assert.equal(streamed, result.text, "流出去的增量要和最终文本一致")
+    await pool.dispose()
+  } finally {
+    delete process.env.MOCK_DOUBAO_CLI_TEXT_THEN_HANG
+  }
+})
+
 test("DoubaoCliPool 长任务里持续有 cli-chat 输出时不会误判卡死", async () => {
   const cwd = tmpDir()
   // mock 正常吐字，只是把首行阈值和静默阈值压到极短；
