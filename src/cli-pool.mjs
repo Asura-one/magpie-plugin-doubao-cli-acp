@@ -49,6 +49,25 @@ import { spawnSpec } from "./cli.mjs"
 import { cliPermissionMode } from "./pure.mjs"
 
 const STDERR_TAIL_MAX = 4_000
+/** 进程收不掉时，SIGTERM 之后等多久补 SIGKILL */
+const KILL_ESCALATE_MS = 3_000
+
+/**
+ * 收掉一个 doubao 前端进程。
+ *
+ * 这个原生前端对 SIGTERM 不一定买账：实测一次「判定卡死」之后插件已经发过
+ * SIGTERM，进程照样活了 8 分 21 秒，还把共享后台服务的连接攥在手里。所以
+ * SIGTERM 无条件再补一发 SIGKILL——它自己退了 SIGKILL 就是空操作。
+ */
+export function terminate(child, { delayMs = KILL_ESCALATE_MS } = {}) {
+  if (!child || child.exitCode !== null || child.signalCode) return
+  try { child.kill("SIGTERM") } catch {}
+  const timer = setTimeout(() => {
+    try { child.kill("SIGKILL") } catch {}
+  }, delayMs)
+  timer.unref?.()
+  try { child.once?.("close", () => clearTimeout(timer)) } catch {}
+}
 
 /**
  * 把 `doubao -p --output-format stream-json` 当成一个 ACP 平替。
@@ -81,16 +100,28 @@ export class DoubaoCliPool {
       return
     }
     await new Promise((resolve, reject) => {
+      const queuedAt = Date.now()
       const waiter = { resolve, reject, signal, onAbort: null }
       if (signal?.aborted) return reject(Object.assign(new Error("cancelled"), { code: "cancelled" }))
       waiter.onAbort = () => {
         const i = this.waiters.indexOf(waiter)
         if (i >= 0) this.waiters.splice(i, 1)
+        clearInterval(ticker)
         reject(Object.assign(new Error("cancelled"), { code: "cancelled" }))
       }
+      // 排队时一声不吭最容易被当成卡死：每 30 秒报一次等了多久
+      const line = () => {
+        const secs = Math.round((Date.now() - queuedAt) / 1000)
+        return `doubao -p 排队中 · 已等 ${secs}s · 前面还有 ${this.waiters.indexOf(waiter) + 1} 个（并发上限 ${this.maxConcurrency}）`
+      }
+      const ticker = setInterval(() => {
+        if (this.waiters.includes(waiter)) this.log?.(line())
+      }, CLI_PROGRESS_LOG_MS)
+      ticker.unref?.()
       signal?.addEventListener?.("abort", waiter.onAbort, { once: true })
       this.waiters.push(waiter)
-      this.log?.(`doubao -p 排队中 · 前面还有 ${this.waiters.length} 个（并发上限 ${this.maxConcurrency}）`)
+      waiter.ticker = ticker
+      this.log?.(line())
     })
     this.active++
   }
@@ -100,6 +131,7 @@ export class DoubaoCliPool {
     const next = this.waiters.shift()
     if (next) {
       next.signal?.removeEventListener?.("abort", next.onAbort)
+      if (next.ticker) clearInterval(next.ticker)
       next.resolve()
     }
   }
@@ -280,7 +312,7 @@ export class DoubaoCliPool {
 
       const timer = setTimeout(() => {
         killedByUs = true
-        try { child.kill("SIGTERM") } catch {}
+        terminate(child)
         if (accumulated) return partialResult(`超时（${Math.round(timeoutMs / 1000)}s）`)
         fail(
           `doubao -p 超时（${Math.round(timeoutMs / 1000)}s，${describeProgress()}）`,
@@ -295,7 +327,7 @@ export class DoubaoCliPool {
         firstTimer = setTimeout(() => {
           if (firstLineSeen || settled) return
           killedByUs = true
-          try { child.kill("SIGTERM") } catch {}
+          terminate(child)
           fail(
             `doubao -p 启动后 ${Math.round(firstMs / 1000)}s 没有任何输出` +
               `（进程已起但既没有 init 也没有日志行，通常是共享后台服务异常：` +
@@ -314,7 +346,7 @@ export class DoubaoCliPool {
           const quiet = Date.now() - lastActivityAt
           if (quiet < idleMs) return
           killedByUs = true
-          try { child.kill("SIGTERM") } catch {}
+          terminate(child)
           if (accumulated) return partialResult(`连续 ${Math.round(quiet / 1000)}s 无输出，判定卡死`)
           fail(
             `doubao -p 连续 ${Math.round(quiet / 1000)}s 没有任何输出，判定卡死（${describeProgress()}）`,
@@ -333,7 +365,7 @@ export class DoubaoCliPool {
 
       const onAbort = () => {
         killedByUs = true
-        try { child.kill("SIGTERM") } catch {}
+        terminate(child)
         finish(resolve, { stopReason: "cancelled", text: "", sessionId: rec.cliSessionId })
       }
       signal?.addEventListener?.("abort", onAbort, { once: true })
@@ -453,13 +485,14 @@ export class DoubaoCliPool {
       this.idleTimer = null
     }
     for (const child of [...this.children]) {
-      try { child.kill("SIGTERM") } catch {}
+      terminate(child)
     }
     this.children.clear()
     this.sessions.clear()
     // 排着队的请求别让它们永远挂着
     for (const w of this.waiters.splice(0)) {
       w.signal?.removeEventListener?.("abort", w.onAbort)
+      if (w.ticker) clearInterval(w.ticker)
       w.reject(Object.assign(new Error("disposed"), { code: "cancelled" }))
     }
     this.active = 0
